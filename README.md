@@ -48,7 +48,7 @@ aerodrome's full name.
 | ▲ on the title strip (or double-click the title) | Collapses the window to its title strip |
 | Right-click an aerodrome | Shows its full name in a small dark box (and lets you pick an ASR if it has more than one) |
 | Green ICAO | The ASR you last opened from the list |
-| Blue text at the right of a row | That aerodrome's active runways: `27` (both ways) or `27/14` (departure/arrival) |
+| Runways at the right of a row | That aerodrome's active runways: **blue** for departures, **green** for arrivals, **orange** for both. The cell widens to show them all |
 
 Drag the title strip to move the window, and drag its edges to resize it.
 
@@ -70,6 +70,9 @@ including ones without an ASR.
 | **x** in the panel | Closes the panel |
 
 Turning a runway on also turns the aerodrome on for that direction.
+
+In the panel, **DEP** is blue and **ARR** green when they are on; a runway used
+both ways has both in orange, and its number takes the same colour.
 
 Changes go through EuroScope's own "Active airport/runway selector dialog". The
 plug-in opens it hidden, ticks the same boxes you would, and presses OK. So
@@ -192,7 +195,14 @@ against several markers. If a future EuroScope version doesn't match, the
 plug-in never calls it. Instead, a click copies the ASR path to the clipboard
 and shows a message. The runway dialog is found and checked the same way; if
 it doesn't match, the runway controls tell you to use OTHER SET > Active
-airports/runways instead. Tested on EuroScope 3.2.12.3 (file version 3.2.13.0).
+airports/runways instead. Tested on EuroScope 3.2.13 and 3.2.14.
+
+On a build the plug-in doesn't know byte for byte, or when another plug-in has
+patched the start of EuroScope's ASR routine, it checks the routine by calling
+EuroScope's ASR manager and confirming it holds a proper list of open ASRs. It
+retries a few seconds after start-up. If that still fails, the message gives
+the EuroScope version; run `.adl info` and send `AerodromeList-info.txt` so
+that build can be supported.
 
 ## Build
 

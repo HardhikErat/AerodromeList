@@ -35,7 +35,7 @@ using namespace adl;
 namespace {
 
 const char* const kPluginName = "Aerodrome List";
-const char* const kPluginVersion = "1.4.1";
+const char* const kPluginVersion = "1.4.3";
 const char* const kPluginAuthor = "Hardhik Erat";
 const char* const kPluginLicense = "Free to use";
 
@@ -88,9 +88,15 @@ const int kChipArrX = 88;
 const int kBoxPad = 6;       // right-click name box
 const int kBoxLineH = 18;
 
-const COLORREF kRunwayText = RGB(110, 190, 230);
-const COLORREF kDepOn = RGB(46, 125, 70);
-const COLORREF kArrOn = RGB(40, 95, 150);
+// Active runways: departures blue, arrivals green, both ways orange
+// (text in the list, chip fill in the runway panel).
+const COLORREF kDepText = RGB(110, 170, 240);
+const COLORREF kArrText = RGB(100, 210, 120);
+const COLORREF kBothText = RGB(240, 165, 70);
+const COLORREF kDepOn = RGB(40, 95, 160);
+const COLORREF kArrOn = RGB(46, 125, 70);
+const COLORREF kBothOn = RGB(170, 100, 30);
+const int kRunwayGap = 5; // space between runways in the list
 
 // Runways the automatic selection may use, from the India vACC briefing.
 // [UseRunways] in the ini overrides these (ICAO=ALL removes a limit).
@@ -428,7 +434,9 @@ private:
 
     // active runways
     const SectorAirport* SectorInfo(const std::string& icao) const;
-    std::wstring RunwaySummary(const std::string& icao) const;
+    struct RunwayToken { std::wstring name; COLORREF colour; };
+    std::vector<RunwayToken> RunwayTokens(const std::string& icao) const;
+    int RunwayCellWidth(HDC dc, const std::string& icao) const;
     void SetRunwayPanel(const std::string& icao);
     int RunwayPanelHeight() const;
     void PaintRunwayPanel(HDC dc);
@@ -551,6 +559,25 @@ public:
 
 AerodromeListPlugin* g_plugin = nullptr;
 
+// "3.2.14.0" from EuroScope.exe's version resource.
+std::string EuroScopeVersion()
+{
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return "?";
+    DWORD handle = 0, size = GetFileVersionInfoSizeW(exe, &handle);
+    if (!size) return "?";
+    std::vector<unsigned char> buf(size);
+    VS_FIXEDFILEINFO* info = nullptr;
+    UINT len = 0;
+    if (!GetFileVersionInfoW(exe, 0, size, buf.data()) ||
+        !VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&info), &len) || !info)
+        return "?";
+    char v[48];
+    sprintf_s(v, "%u.%u.%u.%u", HIWORD(info->dwFileVersionMS), LOWORD(info->dwFileVersionMS),
+              HIWORD(info->dwFileVersionLS), LOWORD(info->dwFileVersionLS));
+    return v;
+}
+
 HINSTANCE ThisModule()
 {
     HINSTANCE inst = nullptr;
@@ -573,11 +600,7 @@ AerodromeListPlugin::AerodromeListPlugin()
     StartIndexing();
     RefreshSectorAirports(true);
     EnsureWindow();
-
-    if (!openerReady_) {
-        Message("Could not hook EuroScope's ASR loader (" + openerDiagnostic_ +
-                "). Clicking an aerodrome will copy its ASR path to the clipboard instead.");
-    }
+    // A failed ASR loader check is retried once EuroScope has fully started (OnTimer).
 }
 
 AerodromeListPlugin::~AerodromeListPlugin()
@@ -714,19 +737,29 @@ const SectorAirport* AerodromeListPlugin::SectorInfo(const std::string& icao) co
     return f == sectorInfo_.end() ? nullptr : &f->second;
 }
 
-// "27" when the same runways are used both ways, else "27/14" (departure/arrival).
-std::wstring AerodromeListPlugin::RunwaySummary(const std::string& icao) const
+// Each active runway once, coloured by what it is used for.
+std::vector<AerodromeListPlugin::RunwayToken> AerodromeListPlugin::RunwayTokens(const std::string& icao) const
 {
+    std::vector<RunwayToken> out;
     const SectorAirport* a = SectorInfo(icao);
-    if (!a) return L"";
-    std::string dep, arr;
+    if (!a) return out;
     for (const RunwayEnd& r : a->runways) {
-        if (r.dep) dep += (dep.empty() ? "" : ",") + r.name;
-        if (r.arr) arr += (arr.empty() ? "" : ",") + r.name;
+        if (!r.dep && !r.arr) continue;
+        out.push_back({Widen(r.name), r.dep && r.arr ? kBothText : (r.dep ? kDepText : kArrText)});
     }
-    if (dep.empty() && arr.empty()) return L"";
-    if (dep == arr) return Widen(dep);
-    return Widen((dep.empty() ? "-" : dep) + "/" + (arr.empty() ? "-" : arr));
+    return out;
+}
+
+// Width of a row's runway cell: at least kSummaryW, wider when the runways need it.
+int AerodromeListPlugin::RunwayCellWidth(HDC dc, const std::string& icao) const
+{
+    int w = 0;
+    for (const RunwayToken& t : RunwayTokens(icao)) {
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, t.name.c_str(), (int)t.name.size(), &sz);
+        w += (w ? kRunwayGap : 0) + sz.cx;
+    }
+    return std::max(kSummaryW, w);
 }
 
 bool AerodromeListPlugin::IsPinned(const std::string& icao) const
@@ -921,8 +954,10 @@ void AerodromeListPlugin::WriteInfo()
     std::wstring file = pluginDir_ + L"\\AerodromeList-info.txt";
     FILE* f = nullptr;
     if (_wfopen_s(&f, file.c_str(), L"w") != 0 || !f) return;
-    fprintf(f, "Aerodrome List %s\nASR loader: %s\nRunway dialog: %s\n\nGRP folders:\n", kPluginVersion,
-            openerDiagnostic_.c_str(), runwayDiagnostic_.c_str());
+    fprintf(f, "Aerodrome List %s on EuroScope %s\nASR loader: %s\nRunway dialog: %s\nMetars list: %s\n\nGRP folders:\n",
+            kPluginVersion, EuroScopeVersion().c_str(), openerDiagnostic_.c_str(), runwayDiagnostic_.c_str(),
+            metarHighlightReady_ ? (refreshSeen_ ? "ready" : "ready, but not allowed to draw on the radar screen")
+                                 : metarDiagnostic_.c_str());
     for (auto& g : index_.grpFolders) {
         auto m = index_.masterByGrp.find(g);
         fprintf(f, "  %s\n    master: %s\n", Narrow(g).c_str(),
@@ -963,7 +998,19 @@ void AerodromeListPlugin::OnTimer(int counter)
     if (counter % 2 == 0) RefreshSectorAirports(false);
 
     // EuroScope only refreshes a plug-in's radar screen when the plug-in may draw there.
-    if (++timerTicks_ == 20 && metarHighlightReady_ && !refreshSeen_ && !drawHintShown_) {
+    ++timerTicks_;
+    // Builds other than the known ones are checked by calling EuroScope, which
+    // only works once its ASR manager exists: try again a little later.
+    if (!openerReady_ && (timerTicks_ == 5 || timerTicks_ == 15)) {
+        openerReady_ = AsrOpener::Initialise(openerDiagnostic_);
+        if (!openerReady_ && timerTicks_ == 15)
+            Message("Could not hook EuroScope's ASR loader on EuroScope " + EuroScopeVersion() + " (" +
+                    openerDiagnostic_ +
+                    "). Clicking an aerodrome will copy its ASR path to the clipboard instead. Please send the "
+                    "file written by .adl info to the plug-in author.");
+    }
+
+    if (timerTicks_ == 20 && metarHighlightReady_ && !refreshSeen_ && !drawHintShown_) {
         drawHintShown_ = true;
         Message("To box the selected aircraft's METARs in the Metars list, allow Aerodrome List to draw on "
                 "\"Standard ES radar screen\" (Other SET > Plug-ins), then restart EuroScope.");
@@ -1448,10 +1495,13 @@ void AerodromeListPlugin::PaintRunwayPanel(HDC dc)
         bool arr = row == 0 ? a->arr : a->runways[row - 1].arr;
         std::wstring label = row == 0 ? L"APT" : Widen(a->runways[row - 1].name);
         RECT lr{panelRc_.left + 8, y, panelRc_.left + kChipDepX - 4, y + kChipH};
-        Text(dc, label, lr, row == 0 ? kTextDim : kTextBright, DT_LEFT | DT_VCENTER);
+        COLORREF labelColour = row == 0 ? kTextDim : kTextBright;
+        if (row > 0 && (dep || arr)) labelColour = dep && arr ? kBothText : (dep ? kDepText : kArrText);
+        Text(dc, label, lr, labelColour, DT_LEFT | DT_VCENTER);
         int cy = y + (kPanelRowH - kChipH) / 2 - 1;
-        chip(kChipDepX, cy, L"DEP", dep, kDepOn);
-        chip(kChipArrX, cy, L"ARR", arr, kArrOn);
+        // Both ways: both chips orange; otherwise DEP blue, ARR green.
+        chip(kChipDepX, cy, L"DEP", dep, dep && arr ? kBothOn : kDepOn);
+        chip(kChipArrX, cy, L"ARR", arr, dep && arr ? kBothOn : kArrOn);
     }
 
     SelectClipRgn(dc, nullptr);
@@ -2155,14 +2205,25 @@ void AerodromeListPlugin::PaintRows(HDC dc, const RECT& rc)
         Text(dc, Widen(a.icao), ir, active ? kActive : kTextBright, DT_LEFT | DT_VCENTER);
 
         // Active runways (click to open the runway panel for this aerodrome).
-        RECT sr{right - kSummaryW, y, right, y + kRowH};
+        // The cell grows to the left when the runways need more room (never past the ICAO).
+        int cellW = std::min(RunwayCellWidth(dc, a.icao), (int)(right - ir.right - 4));
+        RECT sr{right - cellW, y, right, y + kRowH};
         if (a.icao == settings_.runwayPanel) {
             RECT cell{sr.left - 2, y + 1, sr.right + 2, y + kRowH - 1};
             Bevel(dc, cell, kField, false);
         }
-        std::wstring summary = RunwaySummary(a.icao);
-        if (!summary.empty()) Text(dc, summary, sr, kRunwayText, DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
-        else if (i == hover_ && !hoverPin_) Text(dc, L"RWY", sr, kTextDim, DT_RIGHT | DT_VCENTER);
+        std::vector<RunwayToken> tokens = RunwayTokens(a.icao);
+        if (!tokens.empty()) {
+            // Draw right to left so the last runway sits at the right edge.
+            int x = sr.right;
+            for (auto t = tokens.rbegin(); t != tokens.rend() && x > sr.left; ++t) {
+                SIZE sz{};
+                GetTextExtentPoint32W(dc, t->name.c_str(), (int)t->name.size(), &sz);
+                RECT tr{std::max(sr.left, (LONG)(x - sz.cx)), y, x, y + kRowH};
+                Text(dc, t->name, tr, t->colour, DT_RIGHT | DT_VCENTER);
+                x -= sz.cx + kRunwayGap;
+            }
+        } else if (i == hover_ && !hoverPin_) Text(dc, L"RWY", sr, kTextDim, DT_RIGHT | DT_VCENTER);
         // The aerodrome's name is shown on right-click (see ShowNameBox).
     }
 
@@ -2426,7 +2487,14 @@ LRESULT AerodromeListPlugin::HandleRows(UINT msg, WPARAM wp, LPARAM lp)
         }
         // The runway cell at the right opens (or closes) the runway panel, not the ASR.
         int right = rc.right - (HasScrollbar() ? kScrollW + 2 : 4);
-        if (pt.x >= right - kSummaryW - 2) {
+        int cellW = kSummaryW;
+        if (HDC hdc = GetDC(rows_)) {
+            HGDIOBJ oldFont = SelectObject(hdc, listFont_);
+            cellW = RunwayCellWidth(hdc, airports_[visible_[i]].icao);
+            SelectObject(hdc, oldFont);
+            ReleaseDC(rows_, hdc);
+        }
+        if (pt.x >= right - cellW - 2) {
             std::string icao = airports_[visible_[i]].icao;
             SetRunwayPanel(icao == settings_.runwayPanel ? "" : icao);
             return 0;

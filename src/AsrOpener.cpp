@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <cctype>
+#include <cstdio>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -197,6 +198,106 @@ int ReadOpenListGuarded()
     }
 }
 
+// Calls GetApplication/GetAsrManager and checks that the manager holds a sane
+// std::list of ASRs at +0x0C. 1 = looks right, 0 = wrong shape, -1 = fault.
+int ValidateManagerGuarded(GetApplicationFn getApp, GetAsrManagerFn getMgr)
+{
+    __try {
+        void* app = getApp();
+        if (!app) return 0;
+        SharedPtrRaw holder = {nullptr, nullptr};
+        SharedPtrRaw* sp = getMgr(app, nullptr, &holder);
+        uint8_t* manager = sp ? static_cast<uint8_t*>(sp->object) : nullptr;
+        int ok = 0;
+        if (manager && holder.control) {
+            uint8_t* head = *reinterpret_cast<uint8_t**>(manager + kListOffset);
+            if (head) {
+                uint8_t* node = *reinterpret_cast<uint8_t**>(head);
+                int steps = 0;
+                ok = 1;
+                while (node && node != head) {
+                    if (++steps > 256) { ok = 0; break; }
+                    uint8_t* asr = *reinterpret_cast<uint8_t**>(node + kNodeValue);
+                    const char* text = asr ? *reinterpret_cast<const char**>(asr + kAsrPath) : nullptr;
+                    if (!text) { ok = 0; break; }
+                    size_t n = 0;
+                    while (n < (size_t)kMaxPath && text[n]) ++n;
+                    if (n < 4 || n >= (size_t)kMaxPath || _strnicmp(text + n - 4, ".asr", 4) != 0) { ok = 0; break; }
+                    node = *reinterpret_cast<uint8_t**>(node);
+                }
+                if (!node) ok = 0;
+            }
+        }
+        ReleaseShared(holder);
+        return ok;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// The start of a function may be patched by another plug-in ("jmp", "push/ret"
+// or "jmp [mem]"); the bytes after the patch are still EuroScope's.
+bool LooksPatched(const uint8_t* f)
+{
+    return f[0] == 0xE9 || f[0] == 0xEB || f[0] == 0x68 || (f[0] == 0xFF && f[1] == 0x25);
+}
+
+bool OpenLooksRight(const uint8_t* open)
+{
+    if (MatchAt(open, kOpenPrologue, kOpenPrologueLen)) return true;
+    // Patched entry: the rest of the known prologue must still be there.
+    const size_t skip = 7; // push ebp / mov ebp,esp / push ebx / mov ebx,[ebp+8]
+    if (LooksPatched(open) && MatchAt(open + skip, kOpenPrologue + skip, kOpenPrologueLen - skip)) return true;
+    // Another build: the routine reads the manager's list (mov r32,[r32+0Ch]) near its start.
+    for (int i = 0; i < 0x30; ++i)
+        if (open[i] == 0x8B && (open[i + 1] & 0xC0) == 0x40 && (open[i + 1] & 7) != 4 && open[i + 2] == 0x0C)
+            return true;
+    return false;
+}
+
+// call A ... mov ecx,eax ; call B ... mov ecx,[eax] ... call C, tolerant of
+// how the compiler arranged the operands in between.
+bool FindCallChain(uint8_t* q, uint8_t* end, uint8_t*& a, uint8_t*& b, uint8_t*& c)
+{
+    if (q[0] != 0xE8) return false;
+    uint8_t* afterA = q + 5;
+    uint8_t* callB = nullptr;
+    for (uint8_t* r = afterA; r < afterA + 16 && r + 7 <= end; ++r)
+        if (r[0] == 0x8B && r[1] == 0xC8 && r[2] == 0xE8) {
+            callB = r + 2;
+            break;
+        }
+    if (!callB) return false;
+    uint8_t* afterB = callB + 5;
+    uint8_t* callC = nullptr;
+    for (uint8_t* r = afterB; r < afterB + 20 && r + 12 <= end; ++r)
+        if (r[0] == 0x8B && r[1] == 0x08) {
+            // mov ecx,[eax] then (after at most a push or two) call C
+            for (uint8_t* t = r + 2; t < r + 10; ++t)
+                if (t[0] == 0xE8) {
+                    callC = t;
+                    break;
+                }
+            break;
+        }
+    if (!callC) return false;
+    a = CallTarget(q);
+    b = CallTarget(callB);
+    c = CallTarget(callC);
+    return true;
+}
+
+std::string Hex(const uint8_t* p, int n)
+{
+    std::string r;
+    char b[4];
+    for (int i = 0; i < n; ++i) {
+        sprintf_s(b, "%02X", p[i]);
+        r += b;
+    }
+    return r;
+}
+
 std::string Normalise(const std::string& p)
 {
     std::string r = p;
@@ -232,6 +333,7 @@ bool Initialise(std::string& diagnostic)
     const size_t keyLen = sizeof(kKey); // including terminating zero
 
     int candidates = 0;
+    std::string seen;
     for (const Section& d : data) {
         for (uint8_t* s = d.begin; s + keyLen <= d.end; ++s) {
             if (*s != 'A' || std::memcmp(s, kKey, keyLen) != 0 || (s > d.begin && s[-1] != 0)) {
@@ -248,28 +350,44 @@ bool Initialise(std::string& diagnostic)
                     }
                     uint8_t* limit = p + kMaxDistanceFromString;
                     for (uint8_t* q = p + 5; q < limit && q + kCallPatternLen <= c.end; ++q) {
-                        if (!MatchAt(q, kCallPattern, kCallPatternLen)) {
+                        uint8_t *getApp = nullptr, *getMgr = nullptr, *open = nullptr;
+                        bool exact = MatchAt(q, kCallPattern, kCallPatternLen);
+                        if (exact) {
+                            getApp = CallTarget(q);
+                            getMgr = CallTarget(q + 11);
+                            open = CallTarget(q + 25);
+                        } else if (!FindCallChain(q, c.end, getApp, getMgr, open)) {
+                            continue;
+                        }
+                        if (!Contains(c, getApp, 8) || !Contains(c, getMgr, 8) || !Contains(c, open, 0x40)) {
                             continue;
                         }
                         ++candidates;
-                        uint8_t* getApp = CallTarget(q);
-                        uint8_t* getMgr = CallTarget(q + 11);
-                        uint8_t* open = CallTarget(q + 25);
-                        if (!Contains(c, getApp, 8) || !Contains(c, getMgr, 8) || !Contains(c, open, kOpenPrologueLen)) {
-                            continue;
+                        if (seen.empty()) seen = Hex(getApp, 6) + " " + Hex(getMgr, 6) + " " + Hex(open, 16);
+
+                        // The known builds: everything matches byte for byte.
+                        bool known = exact && std::memcmp(getApp, kFramePrologue, sizeof(kFramePrologue)) == 0 &&
+                                     std::memcmp(getMgr, kFramePrologue, sizeof(kFramePrologue)) == 0 &&
+                                     MatchAt(open, kOpenPrologue, kOpenPrologueLen);
+                        // Test switch: ADL_TEST_RUNTIME_CHECK=1 takes the other-build path.
+                        if (known && GetEnvironmentVariableA("ADL_TEST_RUNTIME_CHECK", nullptr, 0) > 0) known = false;
+                        bool ok = known;
+                        if (!ok && OpenLooksRight(open)) {
+                            // Other builds or patched entries: prove it by calling the two
+                            // harmless getters and checking the ASR list they lead to.
+                            ok = ValidateManagerGuarded(reinterpret_cast<GetApplicationFn>(getApp),
+                                                        reinterpret_cast<GetAsrManagerFn>(getMgr)) == 1;
                         }
-                        if (std::memcmp(getApp, kFramePrologue, sizeof(kFramePrologue)) != 0 ||
-                            std::memcmp(getMgr, kFramePrologue, sizeof(kFramePrologue)) != 0 ||
-                            !MatchAt(open, kOpenPrologue, kOpenPrologueLen)) {
-                            continue;
-                        }
+                        if (!ok) continue;
+
                         g_getApplication = reinterpret_cast<GetApplicationFn>(getApp);
                         g_getAsrManager = reinterpret_cast<GetAsrManagerFn>(getMgr);
                         g_openOrActivate = reinterpret_cast<OpenOrActivateFn>(open);
                         g_initialised = true;
                         char buf[160];
-                        sprintf_s(buf, "ASR loader found at EuroScope.exe+0x%X",
-                                  static_cast<unsigned>(open - reinterpret_cast<uint8_t*>(exe)));
+                        sprintf_s(buf, "ASR loader found at EuroScope.exe+0x%X%s",
+                                  static_cast<unsigned>(open - reinterpret_cast<uint8_t*>(exe)),
+                                  known ? "" : " (checked at run time)");
                         diagnostic = buf;
                         return true;
                     }
@@ -278,7 +396,7 @@ bool Initialise(std::string& diagnostic)
         }
     }
 
-    diagnostic = candidates ? "ASR loader signature did not validate for this EuroScope version"
+    diagnostic = candidates ? "ASR loader signature did not validate for this EuroScope version [" + seen + "]"
                             : "ASR loader not found in this EuroScope version";
     return false;
 }
