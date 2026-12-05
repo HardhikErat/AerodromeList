@@ -35,8 +35,12 @@ struct EseData {
 
 bool LoadEse(const std::wstring& file, EseData& out);
 
-// Aerodromes (from `airports`) inside any sector the position owns or covers,
-// plus the aerodrome in the callsign's prefix (VABB for VABB_TWR).
+// The aerodromes (from `airports`) a position controls:
+//  * DEL/GND/TWR and other aerodrome positions: only the aerodrome in the
+//    callsign (VABB for VABB_TWR);
+//  * APP/DEP: that aerodrome plus the controlled aerodromes (ones with ATC
+//    positions in the .ese) inside any sector it owns or covers;
+//  * CTR/FSS: every aerodrome inside any sector it owns or covers.
 std::set<std::string> SectorAerodromes(const EseData& ese, const std::string& callsign,
                                        const std::map<std::string, LatLon>& airports, std::string& positionId,
                                        int& sectorCount);
@@ -55,6 +59,13 @@ struct Wind {
     int gust = 0;          // knots
 };
 Wind ParseWind(const std::string& metar);
+
+// QNH in hPa from "Q1013" (or "A2992", converted); 0 when there is none.
+int ParseQnh(const std::string& metar);
+
+// Lowest flight level (in steps of `step` ft) that is at least `layer` ft above
+// the transition altitude on this QNH, e.g. TA 4000, QNH 1008 -> 55. 0 if unknown.
+int TransitionLevel(int transitionAltitude, int qnh, int layer = 1000, int step = 500);
 
 // --- runway choice ---------------------------------------------------------------------
 

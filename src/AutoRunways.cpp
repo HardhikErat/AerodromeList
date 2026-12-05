@@ -205,6 +205,23 @@ std::set<std::string> SectorAerodromes(const EseData& ese, const std::string& ca
     auto pos = ese.positions.find(callsign);
     if (pos == ese.positions.end() || pos->second.id.empty()) return result;
     positionId = pos->second.id;
+    const std::string& type = pos->second.type;
+    const std::string& own = pos->second.prefix;
+
+    // Delivery, ground and tower (and anything else at one aerodrome) control
+    // only the aerodrome in their callsign: VABB_TWR is VABB.
+    bool approach = type == "APP" || type == "DEP";
+    bool enroute = type == "CTR" || type == "FSS";
+    if (!approach && !enroute) {
+        if (airports.count(own)) result.insert(own);
+        return result;
+    }
+    // An approach unit serves its own aerodrome plus the controlled aerodromes
+    // in its airspace (ones with ATC positions of their own in the .ese), e.g.
+    // VABB_APP: VABB and VANM, not the uncontrolled Juhu.
+    std::set<std::string> controlled;
+    for (const auto& p : ese.positions)
+        if (p.second.type != "ATIS") controlled.insert(p.second.prefix);
 
     for (const EseData::Sector& s : ese.sectors) {
         if (std::find(s.owners.begin(), s.owners.end(), positionId) == s.owners.end()) continue;
@@ -225,10 +242,10 @@ std::set<std::string> SectorAerodromes(const EseData& ese, const std::string& ca
         }
         if (edges.empty()) continue;
         for (const auto& a : airports)
-            if (Inside(a.second, edges)) result.insert(a.first);
+            if ((!approach || controlled.count(a.first)) && Inside(a.second, edges)) result.insert(a.first);
     }
-    // VABB_TWR / VABB_APP always include VABB itself
-    if (airports.count(pos->second.prefix)) result.insert(pos->second.prefix);
+    // VABB_APP always includes VABB itself
+    if (airports.count(own)) result.insert(own);
     return result;
 }
 
@@ -316,6 +333,37 @@ Wind ParseWind(const std::string& metar)
         return w;
     }
     return w;
+}
+
+int ParseQnh(const std::string& metar)
+{
+    std::istringstream in(metar);
+    std::string t;
+    while (in >> t) {
+        std::string u = Upper(t);
+        if (u.size() < 5 || (u[0] != 'Q' && u[0] != 'A')) continue;
+        std::string digits = u.substr(1, 4);
+        if (!std::all_of(digits.begin(), digits.end(), [](char c) { return isdigit((unsigned char)c); })) continue;
+        if (u.size() > 5 && u[5] != '=') continue;
+        int v = atoi(digits.c_str());
+        if (u[0] == 'Q') return v >= 850 && v <= 1100 ? v : 0;
+        int hpa = (int)lround(v * 0.338639); // A2992 = 29.92 inHg
+        return hpa >= 850 && hpa <= 1100 ? hpa : 0;
+    }
+    return 0;
+}
+
+int TransitionLevel(int transitionAltitude, int qnh, int layer, int step)
+{
+    if (transitionAltitude <= 0 || qnh <= 0) return 0;
+    if (step <= 0) step = 500;
+    if (layer < 0) layer = 0;
+    // A flight level's height above sea level on this QNH (about 27 ft per hPa).
+    for (int fl = step; fl <= 60000; fl += step) {
+        double height = fl - (1013 - qnh) * 27.3;
+        if (fl > transitionAltitude && height >= transitionAltitude + layer - 0.5) return fl / 100;
+    }
+    return 0;
 }
 
 // --- runway choice -----------------------------------------------------------------------

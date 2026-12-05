@@ -46,11 +46,54 @@ aerodrome's full name.
 | Type a full ICAO and press **Enter** | Opens that aerodrome's ASR straight away |
 | **Master** button | Goes back to the FIR's Master ASR (`<FIR>\ASR\*Master*.asr`) |
 | ▲ on the title strip (or double-click the title) | Collapses the window to its title strip |
+| ⚙ on the title strip | Chooses the extra columns: Wind, QNH and TL (see below) |
 | Right-click an aerodrome | Shows its full name in a small dark box (and lets you pick an ASR if it has more than one) |
 | Green ICAO | The ASR you last opened from the list |
 | Runways at the right of a row | That aerodrome's active runways: **blue** for departures, **green** for arrivals, **orange** for both. The cell widens to show them all |
 
 Drag the title strip to move the window, and drag its edges to resize it.
+
+### Wind, QNH and TL
+
+Click the gear (⚙) on the title strip and tick **Wind**, **QNH** or **TL**. The
+ticked columns appear between the ICAO and the runways, always in the order
+ICAO, Wind, QNH, TL, Runway, for example:
+
+```
+VOAT  350/05  1012  FL55   04
+```
+
+* **Wind**: direction/speed in knots, with gusts (`270/15G25`), `VRB/03` or `CALM`.
+* **QNH**: in hPa.
+* **TL**: the transition level, exactly as TopSky's **Airfield Data** window
+  shows it. It comes from the `QNHTL` table in the `TopSkyAirspace.txt` of the
+  TopSky that EuroScope has loaded (each FIR's package has its own), applied to
+  the aerodrome's current QNH. For example, with
+  `QNHTL:VOAT,...:70,959,65,977,60,995,55,1014,50,...` VOAT gets FL55 at QNH
+  1012 and FL50 at 1014. An aerodrome that TopSky has no TL for stays empty,
+  as it does in Airfield Data.
+
+The wind and QNH come from the real METARs, the same ones EuroScope shows in
+its Metars list (VATSIM's METAR service). They are fetched for the whole list
+every 5 minutes and updated straight away whenever EuroScope receives a newer
+METAR, so they change with the weather. A field stays empty when the aerodrome
+has no METAR. The window widens when the columns need more room. The choice is
+saved, like everything else. `.adl reload` reads TopSky's table again after you
+change it.
+
+Without TopSky, or to give an aerodrome TopSky has no table for a TL, set its
+transition altitude in `AerodromeList.ini`. The TL is then the lowest flight
+level, in steps of 500 ft (`Step`), at least 1000 ft (`Layer`) above it on the
+current QNH:
+
+```ini
+[TransitionAltitude]
+VOAR=4000
+
+[Transition]
+Layer=1000
+Step=500
+```
 
 ### Active runways
 
@@ -88,10 +131,16 @@ plug-in selects the aerodromes of your sector and sets their runways from the
 real-world wind:
 
 1. Your callsign is looked up in the sector's `.ese` file (`[POSITIONS]`).
-2. Every aerodrome of the sector file that lies inside a sector your position
-   owns or covers (its ID in the sector's `OWNER:` list) is selected, plus the
-   aerodrome in the callsign itself (VABB for `VABB_TWR`). `VABF_CTR` gets the
-   whole FIR; `VABB_APP` gets VABB, Juhu and Navi Mumbai.
+2. The aerodromes your position controls are selected:
+   * **Delivery, ground and tower** (`VABB_DEL`, `VABB_GND`, `VABB_TWR`): only
+     the aerodrome in the callsign, VABB.
+   * **Approach and departure** (`VABB_APP`, `VECC_APP`): the aerodrome in the
+     callsign plus the controlled aerodromes in the approach's airspace, i.e.
+     the ones that have ATC positions of their own in the `.ese`. `VABB_APP`
+     gets VABB and Navi Mumbai (not the uncontrolled Juhu); `VECC_APP` gets
+     VECC.
+   * **Enroute** (`VABF_CTR`): every aerodrome inside a sector the position
+     owns or covers (its ID in the sector's `OWNER:` list), so the whole FIR.
 3. Their real METARs are fetched in one request from VATSIM's METAR service
    (the one EuroScope uses), in the background.
 4. For each aerodrome the main (longest) runway's end with the most headwind is
@@ -142,7 +191,7 @@ VABB=09/27,14/32
 
 Click an aircraft (its symbol or tag) and its departure and destination
 METARs get a yellow box in EuroScope's own **Metars** list, so you don't have to
-search for them. Only aerodromes in the sector of the position you have open
+search for them. Only the aerodromes of the position you have open
 are boxed (the same aerodromes as above):
 
 * both in your sector: both METARs are boxed
@@ -165,6 +214,7 @@ Commands for the EuroScope command line:
 * `.adl auto`: select your position's aerodromes and runways again now
 * `.adl auto VABB_APP`: do it as if you had opened that position (also works offline)
 * `.adl auto off` / `.adl auto on`: switch the automatic selection on position open off or on
+* `.adl col wind`, `.adl col qnh`, `.adl col tl`: show or hide that column
 * `.adl hl VABB VOMM`: box METARs as if an aircraft from VABB to VOMM were selected (a test); `.adl hl` stops
 * `.adl master`: go back to the Master ASR
 * `.adl top`: make the window stay on top of all apps (by default it stays on top of EuroScope only)
