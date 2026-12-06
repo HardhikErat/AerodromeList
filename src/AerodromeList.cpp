@@ -36,7 +36,7 @@ using namespace adl;
 namespace {
 
 const char* const kPluginName = "Aerodrome List";
-const char* const kPluginVersion = "1.5.0";
+const char* const kPluginVersion = "1.6.0";
 const char* const kPluginAuthor = "Hardhik Erat";
 const char* const kPluginLicense = "Free to use";
 
@@ -99,13 +99,16 @@ const COLORREF kDepOn = RGB(40, 95, 160);
 const COLORREF kArrOn = RGB(46, 125, 70);
 const COLORREF kBothOn = RGB(170, 100, 30);
 const int kRunwayGap = 5; // space between runways in the list
-const int kColumnGap = 8; // space between the ICAO, Wind, QNH, TL and runway columns
+const int kColumnGap = 9; // space between the ICAO, Wind, QNH, TL and runway columns (line in the middle)
+const int kColHeaderH = 16; // heading row above the list
+const COLORREF kColumnLine = RGB(90, 90, 90); // lines between the columns
 
 // Optional columns, in the order they are shown after the ICAO.
 enum Column { kColWind, kColQnh, kColTl, kColumnCount };
 const wchar_t* const kColumnNames[kColumnCount] = {L"Wind", L"QNH", L"TL"};
 const wchar_t* const kColumnKeys[kColumnCount] = {L"Wind", L"QNH", L"TL"};
 const wchar_t* const kColumnSample[kColumnCount] = {L"000/00", L"1013", L"FL55"}; // minimum widths
+const wchar_t* const kColumnHeading[kColumnCount] = {L"WIND", L"QNH", L"TL"};
 const int kWeatherRefreshTicks = 300; // seconds between METAR updates for the columns
 
 // Transition altitudes from the India vACC briefing that differ from EuroScope's
@@ -386,7 +389,7 @@ struct SectorAirport {
 struct Airport {
     std::string icao;
     std::string name;
-    std::vector<std::wstring> asrs;
+    std::vector<std::wstring> asrs; // empty: no ASR (listed for its weather and runways only)
 };
 
 // What a click in the runway panel changes.
@@ -445,7 +448,11 @@ private:
     void ScrollTo(int top);
     void TryRestoreScroll();
     void EnsureVisible(int item);
-    void InvalidateRows() { if (rows_) InvalidateRect(rows_, nullptr, FALSE); }
+    void InvalidateRows()
+    {
+        if (rows_) InvalidateRect(rows_, nullptr, FALSE);
+        if (hwnd_) InvalidateRect(hwnd_, &colHeaderRc_, FALSE); // column widths may have changed
+    }
     void ShowNameBox(int item, POINT screenPt);
     void CloseNameBox();
     static LRESULT CALLBACK NameBoxProc(HWND, UINT, WPARAM, LPARAM);
@@ -461,6 +468,16 @@ private:
     void SetWeather(const std::string& icao, const std::string& metar);
     std::wstring ColumnText(int column, const std::string& icao) const;
     void ColumnWidths(HDC dc, int widths[kColumnCount]) const;
+    // x positions (in the list's coordinates) of the columns and the lines between them
+    struct ColumnLayout {
+        int icaoLeft = 0, icaoRight = 0;
+        int left[kColumnCount] = {}, right[kColumnCount] = {}; // equal when the column is hidden
+        int rwyLeft = 0;
+        std::vector<int> lines;
+    };
+    ColumnLayout ComputeColumns(HDC dc) const; // dc must have listFont_ selected
+    void PaintColumnHeader(HDC dc);
+    static bool HasAsr(const Airport& a) { return !a.asrs.empty(); }
     int TransitionAltitudeFor(const std::string& icao);
     int TransitionLevelFor(const std::string& icao, int qnh);
     bool LoadTopSkyQnhTl(); // TopSky's QNHTL table, the one its Airfield Data window uses
@@ -514,7 +531,7 @@ private:
     std::wstring listFace_;
 
     // frame layout & state
-    RECT headerRc_{}, collapseRc_{}, settingsRc_{}, masterRc_{}, fieldRc_{}, rowsRc_{};
+    RECT headerRc_{}, collapseRc_{}, settingsRc_{}, masterRc_{}, fieldRc_{}, colHeaderRc_{}, rowsRc_{};
     RECT panelRc_{}, panelCloseRc_{}, panelDialogRc_{}; // runway panel (empty when closed)
     bool runwayBusy_ = false;
 
@@ -544,7 +561,8 @@ private:
     bool thumbDrag_ = false;
     int thumbGrab_ = 0;
     bool trackingMouse_ = false;
-    int rowContentEnd_ = 0; // x where the ICAO and weather columns end (runway cell hit test)
+    int rwyLeft_ = 1 << 20; // x where the runway column starts (hit test), from the last paint
+    bool hoverCell_ = false;  // pointer over a row's runway cell
 
     Settings settings_;
     std::wstring pluginDir_;
@@ -839,13 +857,13 @@ void AerodromeListPlugin::RebuildList()
 
     airports_.clear();
     for (const std::string& icao : sectorAirports_) {
+        // Every aerodrome of the sector file; those without an ASR are shown dimmed.
         auto f = index_.asrByIcao.find(icao);
-        if (f == index_.asrByIcao.end() || f->second.empty()) continue; // only aerodromes that have an ASR
         Airport a;
         a.icao = icao;
         auto n = index_.airportNames.find(icao);
         if (n != index_.airportNames.end()) a.name = n->second;
-        a.asrs = f->second;
+        if (f != index_.asrByIcao.end()) a.asrs = f->second;
         airports_.push_back(std::move(a));
     }
 
@@ -963,6 +981,7 @@ void AerodromeListPlugin::OpenIcao(std::string icao, int asrChoice)
 void AerodromeListPlugin::OpenItem(int item, int asrChoice)
 {
     if (item < 0 || item >= RowCount()) return;
+    if (!HasAsr(airports_[visible_[item]])) return; // listed for its weather and runways only
     OpenIcao(airports_[visible_[item]].icao, asrChoice);
 }
 
@@ -971,7 +990,8 @@ void AerodromeListPlugin::OpenItem(int item, int asrChoice)
 std::wstring AerodromeListPlugin::ChooseMaster() const
 {
     std::map<std::wstring, int> votes;
-    for (const Airport& a : airports_) votes[ParentDir(a.asrs.front())]++;
+    for (const Airport& a : airports_)
+        if (HasAsr(a)) votes[ParentDir(a.asrs.front())]++;
     std::wstring best;
     int bestVotes = -1;
     for (const auto& kv : votes) {
@@ -1318,6 +1338,53 @@ void AerodromeListPlugin::ColumnWidths(HDC dc, int widths[kColumnCount]) const
     }
 }
 
+AerodromeListPlugin::ColumnLayout AerodromeListPlugin::ComputeColumns(HDC dc) const
+{
+    ColumnLayout l;
+    SIZE icao{};
+    GetTextExtentPoint32W(dc, L"WWWW", 4, &icao);
+    int widths[kColumnCount];
+    ColumnWidths(dc, widths);
+    l.icaoLeft = kPinW;
+    l.icaoRight = kPinW + icao.cx;
+    int x = l.icaoRight;
+    for (int c = 0; c < kColumnCount; ++c) {
+        if (!settings_.columns[c]) {
+            l.left[c] = l.right[c] = x;
+            continue;
+        }
+        l.lines.push_back(x + kColumnGap / 2);
+        l.left[c] = x + kColumnGap;
+        l.right[c] = l.left[c] + widths[c];
+        x = l.right[c];
+    }
+    l.lines.push_back(x + kColumnGap / 2);
+    l.rwyLeft = x + kColumnGap;
+    return l;
+}
+
+// "A/D  WIND  QNH  TL  RWY" above the list, lined up with its columns.
+void AerodromeListPlugin::PaintColumnHeader(HDC dc)
+{
+    RECT hr = colHeaderRc_;
+    Fill(dc, hr, kBody);
+    HGDIOBJ old = SelectObject(dc, listFont_);
+    ColumnLayout l = ComputeColumns(dc);
+    int ox = rowsRc_.left; // the list starts here inside the frame
+    int right = hr.right - 4;
+    auto label = [&](const wchar_t* text, int left, int r) {
+        RECT tr{ox + left, hr.top, std::min(ox + r, right), hr.bottom};
+        if (tr.right > tr.left) Text(dc, text, tr, kText, DT_LEFT | DT_VCENTER);
+    };
+    label(L"A/D", l.icaoLeft, l.rwyLeft);
+    for (int c = 0; c < kColumnCount; ++c)
+        if (settings_.columns[c]) label(kColumnHeading[c], l.left[c], hr.right);
+    label(L"RWY", l.rwyLeft, hr.right);
+    for (int x : l.lines)
+        if (ox + x < right) VLine(dc, ox + x, hr.top, hr.bottom, kColumnLine);
+    SelectObject(dc, old);
+}
+
 void AerodromeListPlugin::SetColumn(int column, bool on)
 {
     if (column < 0 || column >= kColumnCount || settings_.columns[column] == on) return;
@@ -1338,19 +1405,13 @@ void AerodromeListPlugin::FitColumns()
     if (!hwnd_ || !rows_) return;
     HDC dc = GetDC(rows_);
     HGDIOBJ old = SelectObject(dc, listFont_);
-    SIZE icao{};
-    GetTextExtentPoint32W(dc, L"WWWW", 4, &icao);
-    int widths[kColumnCount];
-    ColumnWidths(dc, widths);
+    ColumnLayout l = ComputeColumns(dc);
     int runways = kSummaryW;
     for (const Airport& a : airports_) runways = std::max(runways, RunwayCellWidth(dc, a.icao));
     SelectObject(dc, old);
     ReleaseDC(rows_, dc);
 
-    int need = kPinW + icao.cx + 2 + kColumnGap;
-    for (int c = 0; c < kColumnCount; ++c)
-        if (settings_.columns[c]) need += widths[c] + kColumnGap;
-    need += runways + kScrollW + 2 + 4 + 2; // scrollbar, margin, frame
+    int need = l.rwyLeft + runways + kScrollW + 2 + 4 + 2; // scrollbar, margin, frame
     RECT wr;
     GetWindowRect(hwnd_, &wr);
     if (wr.right - wr.left >= need) return;
@@ -1628,7 +1689,8 @@ void AerodromeListPlugin::Layout()
     int y0 = headerRc_.bottom + 4;
     masterRc_ = {W - 5 - kMasterW, y0, W - 5, y0 + kToolbarH};
     fieldRc_ = {5, y0, masterRc_.left - 5, y0 + kToolbarH};
-    rowsRc_ = {1, fieldRc_.bottom + 5, W - 1, H - 1};
+    colHeaderRc_ = {1, fieldRc_.bottom + 5, W - 1, fieldRc_.bottom + 5 + kColHeaderH};
+    rowsRc_ = {1, colHeaderRc_.bottom + 2, W - 1, H - 1};
 
     // Runway panel docked at the bottom; the list gets what is left (at least ~2 rows).
     panelRc_ = panelCloseRc_ = panelDialogRc_ = RECT{0, 0, 0, 0};
@@ -1719,7 +1781,10 @@ void AerodromeListPlugin::PaintFrame(HDC dc)
     if (down) OffsetRect(&mr, 1, 1);
     Text(dc, L"Master", mr, kTextBright, DT_CENTER | DT_VCENTER);
 
-    // line above the list
+    // heading row, with a line above and below it
+    HLine(dc, 1, rc.right - 1, colHeaderRc_.top - 2, kBevelDark);
+    HLine(dc, 1, rc.right - 1, colHeaderRc_.top - 1, kBevelMid);
+    PaintColumnHeader(dc);
     HLine(dc, 1, rc.right - 1, rowsRc_.top - 2, kBevelDark);
     HLine(dc, 1, rc.right - 1, rowsRc_.top - 1, kBevelMid);
 
@@ -1971,7 +2036,8 @@ std::wstring AerodromeListPlugin::FindEseFile() const
 {
     if (!settings_.eseFile.empty()) return settings_.eseFile;
     std::map<std::wstring, int> votes;
-    for (const Airport& a : airports_) votes[ParentDir(a.asrs.front())]++;
+    for (const Airport& a : airports_)
+        if (HasAsr(a)) votes[ParentDir(a.asrs.front())]++;
     std::vector<std::pair<int, std::wstring>> order;
     for (const auto& kv : votes) order.push_back({-kv.second, kv.first});
     std::sort(order.begin(), order.end());
@@ -2524,7 +2590,7 @@ void AerodromeListPlugin::PaintRows(HDC dc, const RECT& rc)
         if (filter_) GetWindowTextW(filter_, text, 8);
         if (!indexLoaded_) msg = L"Loading...";
         else if (text[0]) msg = L"No match - Enter opens an exact ICAO";
-        else msg = L"No aerodrome ASRs found";
+        else msg = L"No aerodromes in the sector file";
         RECT r = rc;
         r.top += 8;
         Text(dc, msg, r, kTextDim, DT_CENTER | DT_TOP | DT_END_ELLIPSIS);
@@ -2533,10 +2599,8 @@ void AerodromeListPlugin::PaintRows(HDC dc, const RECT& rc)
 
     bool scroll = HasScrollbar();
     int right = rc.right - (scroll ? kScrollW + 2 : 4);
-    SIZE icaoSize;
-    GetTextExtentPoint32W(dc, L"WWWW", 4, &icaoSize);
-    int colW[kColumnCount];
-    ColumnWidths(dc, colW);
+    ColumnLayout lay = ComputeColumns(dc);
+    rwyLeft_ = lay.rwyLeft;
 
     int first = top_ / kRowH;
     int last = std::min(RowCount() - 1, (int)((top_ + rc.bottom) / kRowH));
@@ -2551,42 +2615,43 @@ void AerodromeListPlugin::PaintRows(HDC dc, const RECT& rc)
         bool pinned = i < pinnedVisible_;
         DrawPin(dc, kPinW / 2, y + kRowH / 2, pinned, i == hover_ && hoverPin_);
 
+        // ICAO: bright with an ASR (click opens it), dimmed without one.
         bool active = !lastOpenedIcao_.empty() && a.icao == lastOpenedIcao_;
-        RECT ir{kPinW, y, kPinW + icaoSize.cx + 2, y + kRowH};
-        Text(dc, Widen(a.icao), ir, active ? kActive : kTextBright, DT_LEFT | DT_VCENTER);
+        RECT ir{lay.icaoLeft, y, lay.icaoRight + 2, y + kRowH};
+        Text(dc, Widen(a.icao), ir, active ? kActive : (HasAsr(a) ? kTextBright : kTextDim), DT_LEFT | DT_VCENTER);
 
         // Wind, QNH and TL (each when switched on in the settings menu).
-        int x = ir.right + kColumnGap - 2;
         for (int c = 0; c < kColumnCount; ++c) {
             if (!settings_.columns[c]) continue;
-            RECT cr{x, y, std::min(x + colW[c], right), y + kRowH};
+            RECT cr{lay.left[c], y, std::min(lay.right[c] + 2, right), y + kRowH};
             if (cr.right > cr.left) Text(dc, ColumnText(c, a.icao), cr, kText, DT_LEFT | DT_VCENTER);
-            x += colW[c] + kColumnGap;
         }
-        rowContentEnd_ = std::max((int)ir.right, x - kColumnGap);
 
         // Active runways (click to open the runway panel for this aerodrome).
-        // The cell grows to the left when the runways need more room (never past the columns).
-        int cellW = std::max(0, std::min(RunwayCellWidth(dc, a.icao), right - rowContentEnd_ - 4));
-        RECT sr{right - cellW, y, right, y + kRowH};
-        if (a.icao == settings_.runwayPanel) {
-            RECT cell{sr.left - 2, y + 1, sr.right + 2, y + kRowH - 1};
+        RECT sr{lay.rwyLeft, y, right, y + kRowH};
+        if (a.icao == settings_.runwayPanel && sr.right > sr.left) {
+            RECT cell{sr.left - 3, y + 1, sr.right + 2, y + kRowH - 1};
             Bevel(dc, cell, kField, false);
         }
         std::vector<RunwayToken> tokens = RunwayTokens(a.icao);
         if (!tokens.empty()) {
-            // Draw right to left so the last runway sits at the right edge.
-            int x = sr.right;
-            for (auto t = tokens.rbegin(); t != tokens.rend() && x > sr.left; ++t) {
+            int x = sr.left;
+            for (const RunwayToken& t : tokens) {
+                if (x >= sr.right) break;
                 SIZE sz{};
-                GetTextExtentPoint32W(dc, t->name.c_str(), (int)t->name.size(), &sz);
-                RECT tr{std::max(sr.left, (LONG)(x - sz.cx)), y, x, y + kRowH};
-                Text(dc, t->name, tr, t->colour, DT_RIGHT | DT_VCENTER);
-                x -= sz.cx + kRunwayGap;
+                GetTextExtentPoint32W(dc, t.name.c_str(), (int)t.name.size(), &sz);
+                RECT tr{x, y, std::min((LONG)(x + sz.cx + 1), sr.right), y + kRowH};
+                Text(dc, t.name, tr, t.colour, DT_LEFT | DT_VCENTER);
+                x += sz.cx + kRunwayGap;
             }
-        } else if (i == hover_ && !hoverPin_) Text(dc, L"RWY", sr, kTextDim, DT_RIGHT | DT_VCENTER);
+        }
         // The aerodrome's name is shown on right-click (see ShowNameBox).
     }
+
+    // lines between the columns, down to the last row
+    int bottom = std::min((int)rc.bottom, ContentHeight() - top_);
+    for (int x : lay.lines)
+        if (x < right) VLine(dc, x, 0, bottom, kColumnLine);
 
     // separator between pinned and the rest
     if (pinnedVisible_ > 0 && pinnedVisible_ < RowCount()) {
@@ -2621,6 +2686,7 @@ void AerodromeListPlugin::ShowNameBox(int item, POINT screenPt)
     const Airport& a = airports_[visible_[item]];
     box_.icao = a.icao;
     box_.name = a.name.empty() ? L"(no name in ICAO_Airports.txt)" : Widen(a.name);
+    if (!HasAsr(a)) box_.name += L"  - no ASR";
     box_.asrs.clear();
     if (a.asrs.size() > 1) {
         for (const std::wstring& p : a.asrs) box_.asrs.push_back(p.substr(p.find_last_of(L'\\') + 1));
@@ -2915,16 +2981,7 @@ LRESULT AerodromeListPlugin::HandleRows(UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         // The runway cell at the right opens (or closes) the runway panel, not the ASR.
-        int right = rc.right - (HasScrollbar() ? kScrollW + 2 : 4);
-        int cellW = kSummaryW;
-        if (HDC hdc = GetDC(rows_)) {
-            HGDIOBJ oldFont = SelectObject(hdc, listFont_);
-            cellW = RunwayCellWidth(hdc, airports_[visible_[i]].icao);
-            SelectObject(hdc, oldFont);
-            ReleaseDC(rows_, hdc);
-        }
-        if (rowContentEnd_ > 0) cellW = std::max(kSummaryW / 2, std::min(cellW, right - rowContentEnd_ - 4));
-        if (pt.x >= right - cellW - 2) {
+        if (pt.x >= rwyLeft_ - kColumnGap / 2) {
             std::string icao = airports_[visible_[i]].icao;
             SetRunwayPanel(icao == settings_.runwayPanel ? "" : icao);
             return 0;
@@ -2969,17 +3026,21 @@ LRESULT AerodromeListPlugin::HandleRows(UINT msg, WPARAM wp, LPARAM lp)
         }
         int i = ItemAt(pt.y);
         bool onPin = i >= 0 && pt.x < kPinW;
-        if (pt.x >= rc.right - (HasScrollbar() ? kScrollW : 0)) i = -1;
-        if (i != hover_ || onPin != hoverPin_) {
+        bool onCell = i >= 0 && pt.x >= rwyLeft_ - kColumnGap / 2;
+        if (pt.x >= rc.right - (HasScrollbar() ? kScrollW : 0)) i = -1, onCell = false;
+        if (i != hover_ || onPin != hoverPin_ || onCell != hoverCell_) {
             hover_ = i;
             hoverPin_ = onPin;
+            hoverCell_ = onCell;
             InvalidateRows();
         }
         return 0;
     }
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT) {
-            SetCursor(LoadCursorW(nullptr, dragging_ ? IDC_SIZENS : (hover_ >= 0 ? IDC_HAND : IDC_ARROW)));
+            bool clickable = hover_ >= 0 && hover_ < RowCount() &&
+                             (hoverPin_ || hoverCell_ || HasAsr(airports_[visible_[hover_]]));
+            SetCursor(LoadCursorW(nullptr, dragging_ ? IDC_SIZENS : (clickable ? IDC_HAND : IDC_ARROW)));
             return TRUE;
         }
         break;
@@ -2988,6 +3049,7 @@ LRESULT AerodromeListPlugin::HandleRows(UINT msg, WPARAM wp, LPARAM lp)
         if (hover_ != -1) {
             hover_ = -1;
             hoverPin_ = false;
+            hoverCell_ = false;
             InvalidateRows();
         }
         return 0;

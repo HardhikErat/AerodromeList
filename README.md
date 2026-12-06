@@ -32,14 +32,21 @@ AsrFolders=D:\Some\Path\VABF\ASR\GRP;D:\Another\SectorRoot
 
 ## Use
 
-The window is styled like EuroScope's own lists. It lists the aerodromes of the
-loaded sector file that have an ASR in the GRP folders. Each row shows just the
-pin, the ICAO code and the active runways; right-click a row to see the
+The window is styled like EuroScope's own lists. It lists every aerodrome of
+the loaded sector file, under a heading row (`A/D`, `WIND`, `QNH`, `TL`, `RWY`)
+with a line between the columns. Each row shows the pin, the ICAO code, the
+optional weather columns and the active runways; right-click a row to see the
 aerodrome's full name.
+
+Aerodromes that have an ASR in the GRP folders are shown in white and open
+their ASR when clicked. Aerodromes without an ASR are shown in grey: they are
+listed for their weather and runways only, so clicking their name does nothing
+(their pin and runway cell still work).
 
 | Action | Result |
 |---|---|
-| Click an aerodrome | Opens its ASR, or switches to it if it's already open |
+| Click an aerodrome (white) | Opens its ASR, or switches to it if it's already open |
+| Grey aerodrome | No ASR: listed for its wind, QNH, TL and runways only |
 | Click the pin in front of an aerodrome | Pins it to the top of the list (click again to unpin) |
 | Drag a pinned aerodrome up or down | Changes the order of the pinned aerodromes |
 | Type in the search box | Filters by ICAO code or name; **↓** moves into the list |
@@ -49,7 +56,7 @@ aerodrome's full name.
 | ⚙ on the title strip | Chooses the extra columns: Wind, QNH and TL (see below) |
 | Right-click an aerodrome | Shows its full name in a small dark box (and lets you pick an ASR if it has more than one) |
 | Green ICAO | The ASR you last opened from the list |
-| Runways at the right of a row | That aerodrome's active runways: **blue** for departures, **green** for arrivals, **orange** for both. The cell widens to show them all |
+| RWY column | That aerodrome's active runways: **blue** for departures, **green** for arrivals, **orange** for both. Click it to open the runway panel |
 
 Drag the title strip to move the window, and drag its edges to resize it.
 
@@ -57,10 +64,11 @@ Drag the title strip to move the window, and drag its edges to resize it.
 
 Click the gear (⚙) on the title strip and tick **Wind**, **QNH** or **TL**. The
 ticked columns appear between the ICAO and the runways, always in the order
-ICAO, Wind, QNH, TL, Runway, for example:
+A/D, WIND, QNH, TL, RWY, for example:
 
 ```
-VOAT  350/05  1012  FL55   04
+A/D  | WIND   | QNH  | TL   | RWY
+VOAT | 350/05 | 1012 | FL55 | 04
 ```
 
 * **Wind**: direction/speed in knots, with gusts (`270/15G25`), `VRB/03` or `CALM`.
